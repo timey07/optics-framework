@@ -322,6 +322,28 @@ async def _core_session(client, page, **capabilities):
     return started.content[0].text.split()[1]
 
 
+async def test_mcp_named_window_close_and_download_use_optional_defaults(tmp_path, monkeypatch):
+    fastmcp = pytest.importorskip("fastmcp")
+    from optics_framework.helper.mcp_server import build_server
+
+    monkeypatch.chdir(tmp_path)
+    async with fastmcp.Client(build_server("full")) as client:
+        session_id = await _core_session(client, "tools.html")
+        try:
+            await client.call_tool("tap", {"target": "Open help", "expect_present": ["Ask a question"]})
+            await client.call_tool("close_window", {"session_id": session_id, "event_name": "help_closed"})
+            windows = await client.call_tool("get_window_titles", {"session_id": session_id})
+            assert json.loads(windows.content[0].text) == ["Tools"]
+
+            await client.call_tool("tap", {"target": "Export"})
+            downloaded = await client.call_tool(
+                "run_keyword", {"keyword": "wait_for_download", "params": {"timeout": "2"}}
+            )
+            assert "draft.csv" in downloaded.content[0].text
+        finally:
+            await client.call_tool("terminate_session", {"session_id": session_id})
+
+
 async def test_mcp_tap_waits_through_a_blank_sign_in_hop():
     fastmcp = pytest.importorskip("fastmcp")
     from optics_framework.helper.mcp_server import build_server
@@ -628,6 +650,64 @@ def test_serve_refuses_read_data_from_its_environment():
 
     assert refused.status_code == 400, refused.text
     assert os.environ["PATH"] not in refused.text
+
+
+@pytest.fixture
+def serve_tools():
+    from fastapi.testclient import TestClient
+    from optics_framework.common import expose_api
+
+    with TestClient(expose_api.app) as client:
+        started = client.post("/v1/sessions/start", json={
+            "driver_sources": [{"playwright": {"capabilities": {"headless": True}}}],
+            "elements_sources": ["playwright_find_element", "playwright_page_source"],
+        })
+        started.raise_for_status()
+        session_id = started.json()["session_id"]
+
+        def act(keyword, params):
+            return client.post(f"/v1/sessions/{session_id}/action", json={
+                "mode": "keyword", "keyword": keyword, "params": params,
+            })
+
+        try:
+            act("Launch App", [(FIXTURE / "tools.html").as_uri()]).raise_for_status()
+            yield act
+        finally:
+            client.delete(f"/v1/sessions/{session_id}/stop").raise_for_status()
+
+
+def test_serve_close_window_preserves_omission_and_named_fallbacks(serve_tools):
+    act = serve_tools
+    # The omitted repeat and offsets are numeric strings consumed by Press Element.
+    act("Press Element", {"element": "Open help"}).raise_for_status()
+    assert sorted(act("Get Window Titles", []).json()["data"]["result"]) == ["Help center", "Tools"]
+
+    literal = act("Close Window", {"title": "None"})
+    assert literal.status_code == 404, literal.text
+    assert literal.json()["detail"]["code"] == "E0201"
+
+    closed = act("Close Window", {"event_name": "help_closed"})
+    assert closed.status_code == 200, closed.text
+    assert act("Get Window Titles", []).json()["data"]["result"] == ["Tools"]
+
+    act("Press Element", ["Open help"]).raise_for_status()
+    act("Switch Window", {"title": "Tools", "event_name": "tools_focused"}).raise_for_status()
+    assert act("Get Window Titles", []).json()["data"]["result"] == ["Tools", "Help center"]
+    act("Close Window", {"title": ["None", "Help center"]}).raise_for_status()
+    assert act("Get Window Titles", []).json()["data"]["result"] == ["Tools"]
+
+
+@pytest.mark.parametrize(("filters", "includes_attachment"), [
+    ({}, True),
+    ({"filter_config": ["buttons"]}, False),
+])
+def test_serve_named_optional_list_preserves_default_and_explicit_values(serve_tools, filters, includes_attachment):
+    response = serve_tools("Get Interactive Elements", {"compact": "false", **filters})
+    assert response.status_code == 200, response.text
+    labels = {row["text"] for row in response.json()["data"]["result"]}
+    assert "Open help" in labels
+    assert ("Attachment" in labels) is includes_attachment, labels
 
 
 def test_a_launched_browser_does_not_announce_automation():
